@@ -1,0 +1,90 @@
+name: Sign AutoWiki release grant
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_sha256:
+        description: SHA-256 of the reviewed candidate artifact
+        required: true
+        type: string
+      request_sha256:
+        description: SHA-256 of the exact deployment request
+        required: true
+        type: string
+      target_sha256:
+        description: SHA-256 of the bound target envelope
+        required: true
+        type: string
+      scope:
+        description: Release phase
+        required: true
+        type: choice
+        options:
+          - deploy_closed
+          - open_traffic
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: autowiki-release-grant-${{ inputs.scope }}-${{ inputs.artifact_sha256 }}
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    environment:
+      name: autowiki-release
+    timeout-minutes: 10
+    steps:
+      - name: Validate exact hash inputs
+        env:
+          ARTIFACT: ${{ inputs.artifact_sha256 }}
+          REQUEST: ${{ inputs.request_sha256 }}
+          TARGET: ${{ inputs.target_sha256 }}
+        run: |
+          set -euo pipefail
+          for value in "$ARTIFACT" "$REQUEST" "$TARGET"; do
+            [[ "$value" =~ ^[0-9a-f]{64}$ ]]
+          done
+
+      - name: Create bound grant payload
+        env:
+          ARTIFACT: ${{ inputs.artifact_sha256 }}
+          REQUEST: ${{ inputs.request_sha256 }}
+          TARGET: ${{ inputs.target_sha256 }}
+          SCOPE: ${{ inputs.scope }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, time
+          grant = {
+              "artifact": os.environ["ARTIFACT"],
+              "request": os.environ["REQUEST"],
+              "target": os.environ["TARGET"],
+              "scope": os.environ["SCOPE"],
+              "issued": int(time.time()),
+              "expires": int(time.time()) + 3600,
+              "approval": "APPROVE",
+          }
+          with open("grant.json", "w", encoding="utf-8") as f:
+              json.dump(grant, f, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+              f.write("\n")
+          PY
+          cat grant.json
+
+      - name: Attest the grant with GitHub OIDC
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: grant.json
+          show-summary: true
+
+      - name: Publish the signed grant bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: autowiki-grant-${{ inputs.scope }}-${{ github.run_id }}
+          retention-days: 7
+          if-no-files-found: error
+          path: grant.json
